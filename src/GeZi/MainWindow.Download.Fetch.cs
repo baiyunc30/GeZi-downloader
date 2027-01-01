@@ -1127,6 +1127,29 @@ namespace GeZi
         /// <summary>入队前决定落盘路径：断点文件还在 → 复用原路径续传（不生成 (1) 副本）；否则走唯一命名。
         /// 2026-12-26 第二十轮（用户：「容量下载保护这个功能太激烈了完全没有用，万一用户想下两遍呢」）：
         /// 不再跳过本地已存在的文件，允许重复下载（另存为 (1)/(2)…）。</summary>
+        /// <summary>本地是否已存在「完整且无断点」的同名文件（应跳过重下，issue #59）。</summary>
+        private bool IsCompleteLocalFile(string path, long expectedSize)
+        {
+            try
+            {
+                if (expectedSize <= 0 || string.IsNullOrEmpty(path)) return false;
+                if (!File.Exists(path)) return false;
+                // 有断点/分片/元数据残留就不算完成（预分配文件长度也是总长，不能只看长度）。
+                string partsRoot = _settings != null && !string.IsNullOrWhiteSpace(_settings.PartsRoot)
+                    ? _settings.PartsRoot : null;
+                foreach (string p in PartsPaths.EnumeratePartialPaths(path, partsRoot))
+                {
+                    if (File.Exists(p) || Directory.Exists(p)) return false;
+                }
+                var fi = new FileInfo(path);
+                return fi.Exists && fi.Length == expectedSize;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private string ResolveEnqueueDest(string destDir, string fileName, long size, ISet<string> takenDests)
         {
             string basePath = Path.Combine(destDir, PathUtil.SanitizeFileName(fileName));
@@ -1134,6 +1157,12 @@ namespace GeZi
             {
                 LogDetail("发现断点文件，复用原路径续传：" + fileName);
                 return basePath;
+            }
+            // SkipExistingComplete 开关：本地已存在完整且无断点残留的同名文件时直接跳过，不再另存 (1)。
+            if (_settings != null && _settings.SkipExistingComplete && IsCompleteLocalFile(basePath, size))
+            {
+                LogDetail("本地已存在完整文件，按配置跳过：" + fileName);
+                return null;
             }
             if (File.Exists(basePath) && !File.Exists(basePath + ".geziresume"))
             {
