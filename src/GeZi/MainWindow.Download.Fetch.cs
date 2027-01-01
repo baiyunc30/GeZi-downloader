@@ -570,11 +570,11 @@ namespace GeZi
             List<LinkTarget> targets, bool fromShare, CancellationToken ct = default(CancellationToken),
             bool transit = false)
         {
+            // 取链参数（轮数 / 批量 / 并发 / 限流熔断）从配置读取，缺省回落上游默认值。
+            var options = BuildLinkFetchOptions();
             // 这些网盘只跑一轮；失败交给任务层换链，而换链会复用已转存的 fid。
-            var options = fromShare && !transit
-                && LinkRoutePolicy.IsProviderKind(_share.Kind)
-                ? new GeZi.Providers.Shared.LinkFetchOptions { DelaysMs = new[] { 0 } }
-                : null;
+            if (fromShare && !transit && LinkRoutePolicy.IsProviderKind(_share.Kind))
+                options.DelaysMs = new[] { 0 };
 
             var outcome = await LinkFetchPipeline.FetchAsync(
                 targets,
@@ -600,6 +600,45 @@ namespace GeZi
             Log(string.Format("接口限流/鉴权拒绝中，已暂停后续取链：共 {0} 个文件，已处理 {1} 个、已入队 {2} 个，剩余 {3} 个未再请求；"
                 + "已入队的继续下载，未取链的请冷却 10 分钟以上后重试。",
                 total, processed, queued, Math.Max(0, total - processed)));
+        }
+
+        /// <summary>按 GeZi.config.xml 里的取链参数组装管线选项；未配置或越界项回落上游默认值。</summary>
+        private LinkFetchOptions BuildLinkFetchOptions()
+        {
+            var opt = new LinkFetchOptions();
+            var s = _settings;
+            if (s == null) return opt;
+
+            var delays = ParseDelaysMs(s.LinkFetchDelaysMs);
+            if (delays != null) opt.DelaysMs = delays;
+
+            opt.BatchSize = s.LinkFetchBatchSize > 0 && s.LinkFetchBatchSize <= 100 ? s.LinkFetchBatchSize : 20;
+            opt.BatchConcurrency = s.LinkFetchBatchConcurrency > 0 && s.LinkFetchBatchConcurrency <= 16 ? s.LinkFetchBatchConcurrency : 4;
+            // ≤0 表示不做逐个单请求兜底。
+            opt.SingleRetryMax = s.LinkFetchSingleRetryMax > 500 ? 500 : s.LinkFetchSingleRetryMax;
+            opt.SingleRetryDelayMs = s.LinkFetchSingleRetryDelayMs >= 0 && s.LinkFetchSingleRetryDelayMs <= 10000 ? s.LinkFetchSingleRetryDelayMs : 150;
+            opt.ThrottleBreakRounds = s.LinkFetchThrottleBreakRounds < 0 ? 0 : (s.LinkFetchThrottleBreakRounds > 10 ? 10 : s.LinkFetchThrottleBreakRounds);
+            opt.ThrottleCooldownMs = s.LinkFetchThrottleCooldownMs >= 0 && s.LinkFetchThrottleCooldownMs <= 600000 ? s.LinkFetchThrottleCooldownMs : 3000;
+            opt.ThrottleSingleRetryMax = s.LinkFetchThrottleSingleRetryMax < 0 ? -1 : (s.LinkFetchThrottleSingleRetryMax > 500 ? 500 : s.LinkFetchThrottleSingleRetryMax);
+            opt.ThrottleSingleBreak = s.LinkFetchThrottleSingleBreak < 0 ? 2 : (s.LinkFetchThrottleSingleBreak > 50 ? 50 : s.LinkFetchThrottleSingleBreak);
+            return opt;
+        }
+
+        /// <summary>解析逗号分隔的毫秒延时串（数组长度 = 取链轮数）；空串或含非法值返回 null（改用默认）。</summary>
+        private static int[] ParseDelaysMs(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            var parts = raw.Split(new[] { ',', ';', ' ', '，' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) return null;
+            var list = new List<int>(parts.Length);
+            foreach (var part in parts)
+            {
+                int v;
+                if (!int.TryParse(part.Trim(), out v) || v < 0) return null;
+                if (v > 600000) v = 600000;
+                list.Add(v);
+            }
+            return list.ToArray();
         }
 
         /// <summary>取一批的原始实现（路由 → 网关）。</summary>
